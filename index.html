@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Phòng Thí Nghiệm Sóng Âm Pro</title>
+    <style>
+        :root { --primary: #00e676; --secondary: #2979ff; --bg: #121212; --panel: #1e1e1e; }
+        body {
+            font-family: 'Roboto', sans-serif; background-color: var(--bg); color: #fff;
+            margin: 0; padding: 10px; display: flex; flex-direction: column; gap: 15px;
+        }
+        h3 { margin: 5px 0; border-bottom: 2px solid #333; padding-bottom: 5px; font-size: 1rem; color: #aaa; text-transform: uppercase;}
+        
+        /* Khu vực hiển thị kết quả */
+        .monitor-panel {
+            background: var(--panel); border-radius: 12px; padding: 15px;
+            display: flex; justify-content: space-around; align-items: center;
+            box-shadow: 0 4px 10px rgba(0,0,0,0.5);
+        }
+        .data-box { text-align: center; }
+        .big-text { font-size: 2.5rem; font-weight: bold; color: var(--primary); display: block; }
+        .label { font-size: 0.9rem; color: #888; }
+
+        /* Khu vực đồ thị */
+        canvas {
+            background: #000; width: 100%; height: 120px;
+            border-radius: 8px; border: 1px solid #333; display: block;
+        }
+        .graph-label { position: absolute; margin-top: -115px; margin-left: 10px; font-size: 0.8rem; color: rgba(255,255,255,0.5); pointer-events: none;}
+
+        /* Khu vực điều khiển */
+        .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+        button {
+            padding: 15px; border: none; border-radius: 8px; font-weight: bold; font-size: 1rem; cursor: pointer; color: white;
+        }
+        .btn-mic { background: var(--secondary); }
+        .btn-mic.active { background: #d50000; }
+        .btn-tone { background: #ff9100; }
+        .btn-tone.active { background: #d50000; }
+
+        /* Slider cho Tone Gen */
+        .tone-control { background: var(--panel); padding: 10px; border-radius: 8px; margin-top: 5px;}
+        input[type=range] { width: 100%; height: 10px; margin: 10px 0; }
+        .freq-set { float: right; color: #ff9100; font-weight: bold;}
+    </style>
+</head>
+<body>
+
+    <h3>1. Máy Đo & Phân Tích (Mic)</h3>
+    <div class="monitor-panel">
+        <div class="data-box">
+            <span class="label">Tần số đo được</span>
+            <span id="pitch" class="big-text">--</span>
+            <span class="label">Hz</span>
+        </div>
+        <div class="data-box">
+            <span class="label">Nốt nhạc</span>
+            <span id="note" class="big-text" style="color:white; font-size: 2rem">--</span>
+            <span class="label">Chuẩn</span>
+        </div>
+    </div>
+
+    <div>
+        <canvas id="waveCanvas"></canvas>
+        <div class="graph-label">BIÊN ĐỘ THEO THỜI GIAN (OSCILLOSCOPE)</div>
+    </div>
+
+    <div>
+        <canvas id="fftCanvas"></canvas>
+        <div class="graph-label">PHỔ TẦN SỐ (SPECTRUM FFT)</div>
+    </div>
+
+    <button id="btnMic" class="btn-mic" onclick="toggleMic()">Bật Microphone (Đo)</button>
+
+    <h3 style="margin-top: 20px;">2. Máy Phát Chuẩn (Tone Gen)</h3>
+    <div class="tone-control">
+        <label>Tần số phát: <span id="genFreqVal" class="freq-set">440 Hz</span></label>
+        <input type="range" id="freqSlider" min="100" max="1000" value="440" oninput="updateGenFreq(this.value)">
+        <button id="btnTone" class="btn-tone" style="width:100%" onclick="toggleTone()">Bật Máy Phát</button>
+    </div>
+
+    <script>
+        // --- CẤU HÌNH HỆ THỐNG ---
+        const FILTER_HP = 80;   // Lọc bỏ dưới 80Hz (tiếng ồn nền)
+        const FILTER_LP = 3000; // Lọc bỏ trên 3000Hz (tiếng rít)
+        
+        // Audio Context
+        let audioCtx;
+        let analyser;
+        let micStream;
+        let sourceNode;
+        let oscNode = null; // Oscillator cho máy phát
+        let gainNode = null;
+
+        let isMicOn = false;
+        let isToneOn = false;
+        let animId;
+
+        // Canvas Contexts
+        const waveCanvas = document.getElementById("waveCanvas");
+        const waveCtx = waveCanvas.getContext("2d");
+        const fftCanvas = document.getElementById("fftCanvas");
+        const fftCtx = fftCanvas.getContext("2d");
+
+        // Init Canvas Size
+        function resize() {
+            [waveCanvas, fftCanvas].forEach(c => {
+                c.width = c.clientWidth * 2;
+                c.height = c.clientHeight * 2;
+            });
+            waveCtx.scale(2, 2);
+            fftCtx.scale(2, 2);
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        // --- XỬ LÝ MÁY ĐO (MIC) ---
+        async function toggleMic() {
+            const btn = document.getElementById("btnMic");
+            if (isMicOn) {
+                // Tắt
+                cancelAnimationFrame(animId);
+                micStream.getTracks().forEach(track => track.stop());
+                audioCtx.suspend();
+                isMicOn = false;
+                btn.innerText = "Bật Microphone (Đo)";
+                btn.classList.remove("active");
+                return;
+            }
+
+            // Bật
+            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            await audioCtx.resume();
+
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+                micStream = stream;
+                
+                // 1. Tạo Source
+                sourceNode = audioCtx.createMediaStreamSource(stream);
+                analyser = audioCtx.createAnalyser();
+                analyser.fftSize = 2048;
+
+                // 2. Tạo Bộ Lọc (DSP FILTERS)
+                const hpFilter = audioCtx.createBiquadFilter();
+                hpFilter.type = "highpass";
+                hpFilter.frequency.value = FILTER_HP;
+
+                const lpFilter = audioCtx.createBiquadFilter();
+                lpFilter.type = "lowpass";
+                lpFilter.frequency.value = FILTER_LP;
+
+                // 3. Kết nối: Mic -> HighPass -> LowPass -> Analyser
+                sourceNode.connect(hpFilter);
+                hpFilter.connect(lpFilter);
+                lpFilter.connect(analyser);
+
+                isMicOn = true;
+                btn.innerText = "Dừng Microphone";
+                btn.classList.add("active");
+                loop();
+            } catch (e) { alert("Lỗi Mic: " + e); }
+        }
+
+        // --- XỬ LÝ MÁY PHÁT (TONE GEN) ---
+        function toggleTone() {
+            const btn = document.getElementById("btnTone");
+            const val = document.getElementById("freqSlider").value;
+            
+            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            audioCtx.resume();
+
+            if (isToneOn) {
+                oscNode.stop();
+                oscNode.disconnect();
+                isToneOn = false;
+                btn.innerText = "Bật Máy Phát";
+                btn.classList.remove("active");
+            } else {
+                oscNode = audioCtx.createOscillator();
+                oscNode.type = 'sine'; // Sóng sin chuẩn
+                oscNode.frequency.value = val;
+                
+                gainNode = audioCtx.createGain();
+                gainNode.gain.value = 0.5; // Âm lượng vừa phải
+
+                oscNode.connect(gainNode);
+                gainNode.connect(audioCtx.destination);
+                
+                oscNode.start();
+                isToneOn = true;
+                btn.innerText = "Tắt Máy Phát";
+                btn.classList.add("active");
+            }
+        }
+
+        function updateGenFreq(val) {
+            document.getElementById("genFreqVal").innerText = val + " Hz";
+            if (isToneOn && oscNode) {
+                oscNode.frequency.value = val;
+            }
+        }
+
+        // --- VÒNG LẶP XỬ LÝ & VẼ ---
+        const buf = new Float32Array(2048);
+        const dataArray = new Uint8Array(1024); // Cho FFT
+
+        function loop() {
+            if (!isMicOn) return;
+            animId = requestAnimationFrame(loop);
+
+            analyser.getFloatTimeDomainData(buf);
+            analyser.getByteFrequencyData(dataArray);
+
+            // 1. Tính tần số (Autocorrelation)
+            let ac = autoCorrelate(buf, audioCtx.sampleRate);
+            if (ac !== -1) {
+                document.getElementById("pitch").innerText = Math.round(ac);
+                document.getElementById("note").innerText = getNote(ac);
+            }
+
+            // 2. Vẽ Waveform (Dao động ký)
+            drawWave(buf);
+
+            // 3. Vẽ Spectrum (Phổ tần số)
+            drawSpectrum(dataArray);
+        }
+
+        // --- THUẬT TOÁN TÍNH TẦN SỐ ---
+        function autoCorrelate(buf, sampleRate) {
+            let SIZE = buf.length;
+            let rms = 0;
+            for (let i=0;i<SIZE;i++) rms += buf[i]*buf[i];
+            rms = Math.sqrt(rms/SIZE);
+            if (rms<0.01) return -1; // Noise gate
+
+            let r1=0, r2=SIZE-1, thres=0.2;
+            for (let i=0; i<SIZE/2; i++) if (Math.abs(buf[i])<thres) { r1=i; break; }
+            for (let i=1; i<SIZE/2; i++) if (Math.abs(buf[SIZE-i])<thres) { r2=SIZE-i; break; }
+            buf = buf.slice(r1, r2);
+            SIZE = buf.length;
+
+            let c = new Array(SIZE).fill(0);
+            for (let i=0; i<SIZE; i++)
+                for (let j=0; j<SIZE-i; j++) c[i] = c[i] + buf[j]*buf[j+i];
+
+            let d=0; while (c[d]>c[d+1]) d++;
+            let maxval=-1, maxpos=-1;
+            for (let i=d; i<SIZE; i++) if (c[i] > maxval) { maxval = c[i]; maxpos = i; }
+            let T0 = maxpos;
+
+            let x1=c[T0-1], x2=c[T0], x3=c[T0+1];
+            let a = (x1+x3-2*x2)/2;
+            let b = (x3-x1)/2;
+            if (a) T0 = T0 - b/(2*a);
+
+            return sampleRate/T0;
+        }
+
+        // Hàm đổi tần số ra nốt nhạc
+        function getNote(freq) {
+            const noteStrings = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+            let n = 12 * (Math.log(freq / 440) / Math.log(2)) + 69; // MIDI note number
+            let noteIndex = Math.round(n) % 12;
+            return noteStrings[noteIndex];
+        }
+
+        // --- VẼ ĐỒ THỊ ---
+        function drawWave(buffer) {
+            let w = waveCanvas.width/2; 
+            let h = waveCanvas.height/2;
+            waveCtx.clearRect(0, 0, w, h);
+            waveCtx.lineWidth = 2;
+            waveCtx.strokeStyle = '#00e676'; // Màu xanh lá
+            waveCtx.beginPath();
+            let sliceWidth = w * 1.0 / buffer.length;
+            let x = 0;
+            for(let i = 0; i < buffer.length; i++) {
+                let v = buffer[i] * 4; 
+                let y = h/2 + v * h/2;
+                if(i === 0) waveCtx.moveTo(x, y); else waveCtx.lineTo(x, y);
+                x += sliceWidth;
+            }
+            waveCtx.stroke();
+        }
+
+        function drawSpectrum(data) {
+            let w = fftCanvas.width/2;
+            let h = fftCanvas.height/2;
+            fftCtx.clearRect(0, 0, w, h);
+            let barWidth = (w / data.length) * 2.5;
+            let barHeight;
+            let x = 0;
+            for(let i = 0; i < data.length; i++) {
+                barHeight = data[i] / 2; // Scale height
+                // Màu gradient theo chiều cao
+                fftCtx.fillStyle = `rgb(${barHeight + 100}, 50, 200)`;
+                fftCtx.fillRect(x, h - barHeight, barWidth, barHeight);
+                x += barWidth + 1;
+            }
+        }
+    </script>
+</body>
+</html>
